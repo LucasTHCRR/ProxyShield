@@ -1,6 +1,6 @@
 name: ProxyShield
 version: ${project.version}
-main: de.lucasthcr.bridgesave.proxyshield.paper.PaperMain
+main: dev.paperstream.proxyshield.paper.PaperMain
 api-version: '1.21'
 author: LucasTHCR
 description: Anti-VPN and anti-proxy protection for Folia, with country filtering, webhook alerts and a silent mode.

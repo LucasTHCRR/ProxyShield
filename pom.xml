@@ -4,7 +4,7 @@
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
     <modelVersion>4.0.0</modelVersion>
 
-    <groupId>de.lucasthcr.bridgesave</groupId>
+    <groupId>dev.paperstream</groupId>
     <artifactId>proxyshield-parent</artifactId>
     <version>3.2.0-RELEASE</version>
     <packaging>pom</packaging>
@@ -70,7 +70,7 @@
                 <scope>provided</scope>
             </dependency>
             <dependency>
-                <groupId>de.lucasthcr.bridgesave</groupId>
+                <groupId>dev.paperstream</groupId>
                 <artifactId>proxyshield-common</artifactId>
                 <version>${project.version}</version>
             </dependency>

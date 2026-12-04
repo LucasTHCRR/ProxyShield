@@ -5,7 +5,7 @@
     <modelVersion>4.0.0</modelVersion>
 
     <parent>
-        <groupId>de.lucasthcr.bridgesave</groupId>
+        <groupId>dev.paperstream</groupId>
         <artifactId>proxyshield-parent</artifactId>
         <version>3.2.0-RELEASE</version>
     </parent>
@@ -21,7 +21,7 @@
 
     <dependencies>
         <dependency>
-            <groupId>de.lucasthcr.bridgesave</groupId>
+            <groupId>dev.paperstream</groupId>
             <artifactId>proxyshield-common</artifactId>
         </dependency>
         <dependency>
@@ -94,11 +94,11 @@
                                 -->
                                 <relocation>
                                     <pattern>de.empireblocks.updaterapi</pattern>
-                                    <shadedPattern>de.lucasthcr.bridgesave.proxyshield.libs.updater</shadedPattern>
+                                    <shadedPattern>dev.paperstream.proxyshield.libs.updater</shadedPattern>
                                 </relocation>
                                 <relocation>
                                     <pattern>org.bstats</pattern>
-                                    <shadedPattern>de.lucasthcr.bridgesave.proxyshield.bstats</shadedPattern>
+                                    <shadedPattern>dev.paperstream.proxyshield.bstats</shadedPattern>
                                 </relocation>
                             </relocations>
                         </configuration>

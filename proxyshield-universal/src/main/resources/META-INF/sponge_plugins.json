@@ -25,7 +25,7 @@
     {
       "id": "proxyshield",
       "name": "ProxyShield",
-      "entrypoint": "de.lucasthcr.bridgesave.proxyshield.sponge.SpongeMain",
+      "entrypoint": "dev.paperstream.proxyshield.sponge.SpongeMain",
       "description": "Anti-VPN and anti-proxy protection with country filtering, webhook alerts and a silent mode."
     }
   ]
