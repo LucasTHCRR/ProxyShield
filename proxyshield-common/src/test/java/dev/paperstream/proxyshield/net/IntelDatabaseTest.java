@@ -93,4 +93,46 @@ class IntelDatabaseTest {
    void garbageIsRefused() {
       assertThrows(IOException.class, () -> new IntelDatabase(new byte[] {1, 2, 3}));
    }
+
+   @Test
+   void mismatchedSignatureIsFetchedPastTheCache(@org.junit.jupiter.api.io.TempDir java.nio.file.Path folder) throws Exception {
+      byte[] good;
+      byte[] signature;
+      try (var in = IntelDatabase.class.getResourceAsStream("/intel-snapshot.mmdb.gz");
+            var sig = IntelDatabase.class.getResourceAsStream("/intel-snapshot.sig")) {
+         good = in.readAllBytes();
+         signature = sig.readAllBytes();
+      }
+      var requests = new java.util.concurrent.ConcurrentLinkedQueue<String>();
+      var broken = new java.util.concurrent.atomic.AtomicBoolean();
+      var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+      server.createContext("/", exchange -> {
+         String uri = exchange.getRequestURI().toString();
+         requests.add(uri);
+         byte[] body = uri.contains(".sig") ? signature : good.clone();
+         if (!uri.contains(".sig") && (broken.get() || !uri.contains("?t="))) {
+            body[body.length / 2] ^= 1;
+         }
+         exchange.sendResponseHeaders(200, body.length);
+         exchange.getResponseBody().write(body);
+         exchange.close();
+      });
+      server.start();
+      try {
+         String source = "http://127.0.0.1:" + server.getAddress().getPort() + "/intel-lite.mmdb.gz";
+         IntelDatabase database = new IntelDatabase(new dev.paperstream.proxyshield.testing.RecordingPlatform(folder.resolve("a")));
+         assertTrue(database.refresh(source, 5));
+         assertTrue(database.loaded());
+         assertEquals(4, requests.size());
+         assertTrue(requests.stream().anyMatch(uri -> uri.contains(".mmdb.gz.sig?t=")));
+         assertFalse(database.due(3_600_000L));
+
+         broken.set(true);
+         IntelDatabase empty = new IntelDatabase(new dev.paperstream.proxyshield.testing.RecordingPlatform(folder.resolve("b")));
+         assertFalse(empty.refresh(source, 5));
+         assertFalse(empty.loaded());
+      } finally {
+         server.stop(0);
+      }
+   }
 }

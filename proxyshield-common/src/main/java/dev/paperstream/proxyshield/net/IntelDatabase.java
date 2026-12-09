@@ -49,6 +49,7 @@ public final class IntelDatabase {
 
    private static final byte[] MARKER = marker();
    private static final int MAX_BYTES = 256 * 1024 * 1024;
+   private static final long RETRY_MILLIS = 600_000L;
    // Oeffentlicher Schluessel von intel.paperstream.dev, damit niemand Daten unterschieben kann
    static final String PUBLIC_KEY = "+VaJhOVqyD/USYygb/isK/EQVa8UJ/RmLHcmSMXWSO8=";
    private static final String SNAPSHOT = "intel-snapshot.mmdb.gz";
@@ -61,6 +62,7 @@ public final class IntelDatabase {
    private final Path stampFile;
    private volatile Db db;
    private volatile long lastRefreshMillis;
+   private volatile long retryAtMillis;
 
    public IntelDatabase(Platform platform) {
       this.platform = platform;
@@ -111,7 +113,9 @@ public final class IntelDatabase {
    }
 
    public boolean due(long intervalMillis) {
-      return lastRefreshMillis == 0L || System.currentTimeMillis() - lastRefreshMillis >= intervalMillis;
+      long now = System.currentTimeMillis();
+      return lastRefreshMillis == 0L || now - lastRefreshMillis >= intervalMillis
+            || retryAtMillis > 0L && now >= retryAtMillis;
    }
 
    public Hit lookup(String ip) {
@@ -196,8 +200,12 @@ public final class IntelDatabase {
    }
 
    static boolean verify(byte[] data, String signatureBase64) {
+      return verify(data, signatureBase64, PUBLIC_KEY);
+   }
+
+   static boolean verify(byte[] data, String signatureBase64, String publicKey) {
       try {
-         byte[] raw = java.util.Base64.getDecoder().decode(PUBLIC_KEY);
+         byte[] raw = java.util.Base64.getDecoder().decode(publicKey);
          byte[] prefix = {0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00};
          byte[] encoded = new byte[prefix.length + raw.length];
          System.arraycopy(prefix, 0, encoded, 0, prefix.length);
@@ -235,6 +243,7 @@ public final class IntelDatabase {
       if (source == null || source.isBlank()) {
          return loaded();
       }
+      retryAtMillis = 0L;
       try {
          HttpURLConnection connection = (HttpURLConnection) URI.create(source).toURL().openConnection();
          connection.setConnectTimeout(timeoutSeconds * 1000);
@@ -261,9 +270,16 @@ public final class IntelDatabase {
          }
          if (requireSignature) {
             byte[] packed = Files.readAllBytes(partial);
-            if (!verify(packed, fetchText(source + ".sig", timeoutSeconds))) {
+            int query = source.indexOf('?');
+            String signature = query < 0 ? source + ".sig" : source.substring(0, query) + ".sig" + source.substring(query);
+            if (!verify(packed, fetchText(signature, timeoutSeconds))) {
                Files.deleteIfExists(partial);
-               platform.warn("Ignored a PaperStream Intel database whose signature does not match.");
+               if (query < 0) {
+                  // Datei und Signatur stammen aus verschiedenen Staenden, einmal am Cache vorbei holen
+                  return refresh(source + "?t=" + System.currentTimeMillis(), timeoutSeconds, true);
+               }
+               retryAtMillis = System.currentTimeMillis() + RETRY_MILLIS;
+               platform.warn("Ignored a PaperStream Intel database whose signature does not match, trying again in 10 minutes.");
                lastRefreshMillis = System.currentTimeMillis();
                return loaded();
             }

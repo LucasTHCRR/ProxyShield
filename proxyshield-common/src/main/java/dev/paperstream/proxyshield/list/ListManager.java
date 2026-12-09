@@ -51,8 +51,6 @@ import java.util.zip.GZIPInputStream;
  */
 public final class ListManager {
 
-   private static final String USER_AGENT = "ProxyShield/2.2 (+https://modrinth.com)";
-
    /**
     * How hard to try, and how long to wait between attempts.
     *
@@ -363,7 +361,7 @@ public final class ListManager {
       URLConnection connection = url.openConnection();
       connection.setConnectTimeout(timeoutSeconds * 1000);
       connection.setReadTimeout(timeoutSeconds * 1000);
-      connection.setRequestProperty("User-Agent", USER_AGENT);
+      connection.setRequestProperty("User-Agent", "ProxyShield/" + platform.version() + " (+https://modrinth.com)");
       connection.setRequestProperty("Accept-Encoding", "gzip");
 
       if (connection instanceof HttpURLConnection http) {
