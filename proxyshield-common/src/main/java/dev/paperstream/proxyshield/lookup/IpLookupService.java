@@ -25,9 +25,12 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.net.HttpURLConnection;
 import java.net.URI;
-import java.net.URL;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
+import java.time.Duration;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Locale;
@@ -45,8 +48,6 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class IpLookupService implements LookupProvider {
 
-   private static final String USER_AGENT = "ProxyShield/2.2";
-
    /** Consecutive failures before the endpoint is skipped for a while. */
    private static final int BREAKER_THRESHOLD = 3;
 
@@ -57,8 +58,19 @@ public final class IpLookupService implements LookupProvider {
    /** Redirects to follow before giving up, enough for a http-to-https hop and a path move. */
    private static final int MAX_REDIRECTS = 3;
 
+   // Ein Client fuer alle Anbieter, haelt Verbindungen offen (HTTP/2, kein Handshake pro Join)
+   // Erst beim ersten Zugriff bauen, TLS vorzubereiten kostet sonst Zeit im Serverstart
+   private static final class Http {
+      static final HttpClient CLIENT = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_2)
+            .followRedirects(HttpClient.Redirect.NEVER)
+            .connectTimeout(Duration.ofSeconds(5))
+            .build();
+   }
+
    private final Platform platform;
    private final ProviderDefinition definition;
+   private final IntelRoute route;
    private final int timeoutMillis;
    private final TokenBucket limiter;
    private final boolean debug;
@@ -76,7 +88,12 @@ public final class IpLookupService implements LookupProvider {
    private final AtomicLong totalLatencyMillis = new AtomicLong();
 
    public IpLookupService(Platform platform, ShieldConfig config, ProviderDefinition definition) {
+      this(platform, config, definition, IntelRoute.of(definition));
+   }
+
+   IpLookupService(Platform platform, ShieldConfig config, ProviderDefinition definition, IntelRoute route) {
       this.platform = platform;
+      this.route = route;
       this.definition = definition;
       this.timeoutMillis = config.apiTimeoutMillis();
       this.limiter = new TokenBucket(definition.rateLimitPerMinute());
@@ -99,7 +116,7 @@ public final class IpLookupService implements LookupProvider {
 
    /** Host portion of the endpoint, for log lines and {@code /proxyshield info}. */
    public String host() {
-      return definition.host();
+      return route == null ? definition.host() : route.host();
    }
 
    public double weight() {
@@ -135,7 +152,32 @@ public final class IpLookupService implements LookupProvider {
 
       long started = System.currentTimeMillis();
       Outcome outcome = new Outcome((int) Math.min(timeoutMillis, left));
-      LookupResult result = query(definition.url(ip), ip, 0, outcome);
+      int server = route == null ? 0 : route.active();
+      LookupResult result = query(url(server, ip), ip, 0, outcome);
+      if (route != null && outcome.unreachable) {
+         int other = route.failed(server, System.currentTimeMillis());
+         if (other >= 0) {
+            platform.info("PaperStream Intel did not answer (" + result.failureReason() + "), using "
+                  + route.host() + " now.");
+            // Beide Versuche teilen sich die Zeit von einem, der Join wartet nie laenger als vorher
+            left = Math.min(timeoutMillis, left) - (System.currentTimeMillis() - started);
+            if (left < 50) {
+               // Keine Zeit mehr fuer diesen Login, der naechste fragt schon den anderen Server
+               probing.set(false);
+               queries.incrementAndGet();
+               failures.incrementAndGet();
+               totalLatencyMillis.addAndGet(System.currentTimeMillis() - started);
+               return result;
+            }
+            outcome = new Outcome((int) left);
+            result = query(url(other, ip), ip, 0, outcome);
+         }
+      }
+      if (outcome.cancelled) {
+         // Selbst abgebrochen, weil das Urteil schon feststand: kein Ausfall des Dienstes
+         probing.set(false);
+         return result;
+      }
       totalLatencyMillis.addAndGet(System.currentTimeMillis() - started);
       queries.incrementAndGet();
 
@@ -153,10 +195,17 @@ public final class IpLookupService implements LookupProvider {
       return result;
    }
 
+   private String url(int server, String ip) {
+      String url = definition.url(ip);
+      return route == null ? url : route.url(server, url);
+   }
+
    // Was beim Request schiefging: Timeout und 429 oeffnen den Breaker sofort
    private static final class Outcome {
       final int timeoutMillis;
       boolean tripNow;
+      boolean cancelled;
+      boolean unreachable;
       long retryAfterMillis;
 
       Outcome(int timeoutMillis) {
@@ -187,36 +236,30 @@ public final class IpLookupService implements LookupProvider {
       }
    }
 
-   /**
-    * Performs one request, following a redirect by hand where the JDK will not.
-    * <p>
-    * {@code HttpURLConnection} follows 301 and 302 on its own but ignores 307 and 308 entirely, and
-    * it never follows a redirect that changes protocol. A service that moved to HTTPS, or answers
-    * {@code 308 Permanent Redirect}, therefore looked like a hard failure and got its provider
-    * dropped into the circuit breaker for no reason.
-    */
+   // Redirects von Hand, nur zum selben Host und nie auf http
    private LookupResult query(String endpoint, String ip, int hop, Outcome outcome) {
-      HttpURLConnection connection = null;
-      boolean reusable = false;
       try {
-         URL url = URI.create(endpoint).toURL();
-         connection = (HttpURLConnection) url.openConnection();
-         connection.setInstanceFollowRedirects(false);
-         connection.setConnectTimeout(outcome.timeoutMillis);
-         connection.setReadTimeout(outcome.timeoutMillis);
-         connection.setRequestProperty("User-Agent", USER_AGENT);
-         connection.setRequestProperty("Accept", "application/json");
+         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(endpoint))
+               .timeout(Duration.ofMillis(outcome.timeoutMillis))
+               .header("User-Agent", "ProxyShield/" + platform.version())
+               .header("Accept", "application/json")
+               .GET();
          if (definition.keyStyle() == ProviderDefinition.KeyStyle.HEADER
                && definition.key() != null) {
-            connection.setRequestProperty(definition.keyHeader(), definition.key());
+            request.header(definition.keyHeader(), definition.key());
          }
          for (Map.Entry<String, String> header : definition.headers(ip).entrySet()) {
-            connection.setRequestProperty(header.getKey(), header.getValue());
+            request.header(header.getKey(), header.getValue());
          }
 
-         int status = connection.getResponseCode();
+         HttpResponse<InputStream> response =
+               Http.CLIENT.send(request.build(), HttpResponse.BodyHandlers.ofInputStream());
+         int status = response.statusCode();
+         if (status < 200 || status >= 300) {
+            response.body().close();
+         }
          if (status >= 300 && status < 400) {
-            String location = connection.getHeaderField("Location");
+            String location = response.headers().firstValue("Location").orElse(null);
             if (location == null || location.isBlank()) {
                return LookupResult.failed("HTTP " + status + " without a Location header");
             }
@@ -235,36 +278,54 @@ public final class IpLookupService implements LookupProvider {
          }
          if (status == 429) {
             outcome.tripNow = true;
-            outcome.retryAfterMillis = retryAfter(connection.getHeaderField("Retry-After"));
+            outcome.retryAfterMillis = retryAfter(response.headers().firstValue("Retry-After").orElse(null));
             return LookupResult.failed("provider rate limited us (HTTP 429)");
          }
          if (status == 401 || status == 403) {
             return LookupResult.failed("HTTP " + status + ", check the API key");
          }
          if (status < 200 || status >= 300) {
+            outcome.unreachable = status >= 500;
             return LookupResult.failed("HTTP " + status);
          }
 
-         String body = readBody(connection);
-         reusable = true;
+         String body = readBody(response.body());
          LookupResult parsed = parse(body, ip);
          if (debug) {
             platform.info("[debug] " + definition.id() + " for " + ip + " -> " + summary(parsed)
                   + " | raw: " + truncate(body));
          }
          return parsed;
-      } catch (java.net.SocketTimeoutException timeout) {
+      } catch (HttpTimeoutException timeout) {
          outcome.tripNow = true;
+         outcome.unreachable = true;
          return LookupResult.failed("timed out after " + outcome.timeoutMillis + " ms");
+      } catch (InterruptedException interrupted) {
+         Thread.currentThread().interrupt();
+         outcome.cancelled = true;
+         return LookupResult.failed("interrupted");
       } catch (IOException | RuntimeException failure) {
+         outcome.unreachable = failure instanceof IOException;
          return LookupResult.failed(failure.getClass().getSimpleName() + ": "
                + redact(failure.getMessage()));
-      } finally {
-         // Vollstaendig gelesene Verbindungen bleiben offen und werden wiederverwendet (Keep-Alive)
-         if (connection != null && !reusable) {
-            connection.disconnect();
-         }
       }
+   }
+
+   // Haelt die Verbindung zu PaperStream Intel warm, damit der erste Join nach einer Pause schnell ist
+   public void keepWarm() {
+      if (!"paperstream".equals(definition.id())) {
+         return;
+      }
+      if (route != null) {
+         route.measureIfDue(Http.CLIENT, "ProxyShield/" + platform.version(), platform::info);
+      }
+      URI health = URI.create(url(route == null ? 0 : route.active(), "1.1.1.1")).resolve("/health");
+      HttpRequest request = HttpRequest.newBuilder(health)
+            .timeout(Duration.ofSeconds(5))
+            .header("User-Agent", "ProxyShield/" + platform.version())
+            .GET()
+            .build();
+      Http.CLIENT.sendAsync(request, HttpResponse.BodyHandlers.discarding());
    }
 
    private static String summary(LookupResult result) {
@@ -280,9 +341,9 @@ public final class IpLookupService implements LookupProvider {
       return flat.length() > 1500 ? flat.substring(0, 1500) + "..." : flat;
    }
 
-   private String readBody(HttpURLConnection connection) throws IOException {
+   private String readBody(InputStream input) throws IOException {
       StringBuilder body = new StringBuilder();
-      try (InputStream stream = connection.getInputStream();
+      try (InputStream stream = input;
             BufferedReader reader = new BufferedReader(
                   new InputStreamReader(stream, StandardCharsets.UTF_8))) {
          char[] chunk = new char[1024];

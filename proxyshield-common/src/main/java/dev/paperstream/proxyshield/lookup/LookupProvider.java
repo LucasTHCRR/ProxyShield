@@ -49,4 +49,9 @@ public interface LookupProvider {
    default boolean intelExhausted() {
       return false;
    }
+
+   /** Ob ein Notfall-Eingriff alle Dienste abgeschaltet hat. */
+   default boolean suspended() {
+      return false;
+   }
 }
