@@ -20,6 +20,7 @@ package dev.paperstream.proxyshield.lookup;
 
 import dev.paperstream.proxyshield.cache.ExpiringCache;
 import dev.paperstream.proxyshield.config.ShieldConfig;
+import dev.paperstream.proxyshield.net.EmergencySwitch;
 import dev.paperstream.proxyshield.net.IpAddresses;
 import dev.paperstream.proxyshield.platform.Platform;
 import dev.paperstream.proxyshield.storage.ShieldStorage;
@@ -79,11 +80,17 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
    private final long cleanSettleMillis;
    private final AtomicLong cleanSettles = new AtomicLong();
    private final AtomicLong stagedSkips = new AtomicLong();
+   private final int lateAnswerMillis;
+   private volatile java.util.function.BiConsumer<String, java.util.Set<java.util.UUID>> lateFlag;
    private final long cleanTtlMillis;
    private final long flaggedTtlMillis;
    private final long totalBudgetMillis;
    private final ExecutorService executor;
+   private final java.util.concurrent.ScheduledExecutorService warmer;
    private final ShieldStorage storage;
+   private final java.util.Set<String> distrusted;
+   private final boolean emergency;
+   private final boolean suspended;
 
    /** Lookups already running, so a burst from one address costs one request, not one each. */
    private final ConcurrentHashMap<String, CompletableFuture<LookupResult>> inFlight =
@@ -119,6 +126,15 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
     */
    public FailoverLookupService(Platform platform, ShieldConfig config,
          FailoverLookupService previous, ShieldStorage storage) {
+      this(platform, config, previous, storage, EmergencySwitch.Measures.NONE);
+   }
+
+   public FailoverLookupService(Platform platform, ShieldConfig config,
+         FailoverLookupService previous, ShieldStorage storage, EmergencySwitch.Measures measures) {
+      this.distrusted = measures.distrusted();
+      this.emergency = measures.changesProviders();
+      List<ProviderDefinition> definitions = measures.apply(config.providers());
+      this.suspended = definitions.isEmpty() && !config.providers().isEmpty();
       this.platform = platform;
       this.storage = storage;
       this.mode = config.lookupMode();
@@ -127,6 +143,7 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
       this.intelSettlesHome = config.apiIntelSettlesHome();
       this.homeBudgetMillis = config.apiHomeTotalTimeoutMillis();
       this.cleanSettleMillis = config.apiCleanSettleMillis();
+      this.lateAnswerMillis = config.apiLateAnswerMillis();
       this.cleanTtlMillis = config.apiCacheMinutes() * 60_000L;
       this.flaggedTtlMillis = config.apiFlaggedCacheMinutes() * 60_000L;
       this.totalBudgetMillis = config.apiTotalTimeoutMillis();
@@ -134,7 +151,7 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
 
       List<IpLookupService> built = new ArrayList<>();
       List<String> unusable = new ArrayList<>();
-      for (ProviderDefinition definition : config.providers()) {
+      for (ProviderDefinition definition : definitions) {
          if (definition.usable()) {
             built.add(new IpLookupService(platform, config, definition));
          } else {
@@ -153,6 +170,10 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
       this.executor = Executors.newFixedThreadPool(
             Math.max(config.apiMaxParallel(), Math.max(1, providers.size())),
             daemonThreads());
+      this.warmer = Executors.newSingleThreadScheduledExecutor(daemonThreads());
+      // Alle 45 s, Cloudflare schliesst freie Verbindungen sonst
+      warmer.scheduleWithFixedDelay(() -> providers.forEach(IpLookupService::keepWarm),
+            0L, 45L, java.util.concurrent.TimeUnit.SECONDS);
    }
 
    private ExpiringCache<String, LookupResult> inheritableCache(FailoverLookupService previous,
@@ -164,11 +185,20 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
       }
       for (Map.Entry<String, Long> entry : previous.cache.expirySnapshot().entrySet()) {
          LookupResult value = previous.cache.peek(entry.getKey());
-         if (value != null) {
+         if (value != null && !distrusted(value)) {
             fresh.putWithExpiry(entry.getKey(), value, entry.getValue());
          }
       }
       return fresh;
+   }
+
+   private boolean distrusted(LookupResult result) {
+      return result.sources().stream().anyMatch(distrusted::contains);
+   }
+
+   @Override
+   public boolean suspended() {
+      return suspended;
    }
 
    private static ThreadFactory daemonThreads() {
@@ -178,6 +208,12 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
          thread.setDaemon(true);
          return thread;
       };
+   }
+
+   // Wird eine Minute lang mehrmals gerufen, wenn eine Antwort nach dem Login die Adresse doch noch belastet.
+   // Die Menge merkt sich, welche Spieler zu diesem Treffer schon dran waren
+   public void onLateFlag(java.util.function.BiConsumer<String, java.util.Set<java.util.UUID>> listener) {
+      lateFlag = listener;
    }
 
    /** Number of endpoints in the chain. */
@@ -257,17 +293,13 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
          }
          Round round = mode == ShieldConfig.LookupMode.FAILOVER
                ? new Round(failover(ip), true)
-               : consensus(ip, endUserNetwork ? cleanSettleMillis : 0, endUserNetwork && intelSettlesHome);
+               : consensus(ip, key, endUserNetwork ? cleanSettleMillis : 0, endUserNetwork && intelSettlesHome,
+                     endUserNetwork);
          LookupResult result = round.result();
 
          lookups.incrementAndGet();
          if (result.resolved()) {
-            long ttl = ttlFor(round);
-            cache.put(key, result, ttl);
-            if (storage != null) {
-               storage.put(key, new ShieldStorage.CachedVerdict(result,
-                     System.currentTimeMillis() + ttl));
-            }
+            remember(key, round);
          } else {
             // Deliberately not cached: a chain-wide failure says nothing about the address.
             failures.incrementAndGet();
@@ -279,6 +311,14 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
          throw unexpected;
       } finally {
          inFlight.remove(key, fresh);
+      }
+   }
+
+   private void remember(String key, Round round) {
+      long ttl = ttlFor(round);
+      cache.put(key, round.result(), ttl);
+      if (storage != null) {
+         storage.put(key, new ShieldStorage.CachedVerdict(round.result(), System.currentTimeMillis() + ttl));
       }
    }
 
@@ -334,7 +374,7 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
     * Either way the round returns as soon as the threshold is reached and cancels what is still
     * running, so an obvious VPN costs the latency of the fastest provider that recognises it.
     */
-   private Round consensus(String ip, long softMillis, boolean trustIntel) {
+   private Round consensus(String ip, String key, long softMillis, boolean trustIntel, boolean home) {
       ExecutorCompletionService<ProviderAnswer> completions =
             new ExecutorCompletionService<>(executor);
       List<Future<ProviderAnswer>> pending = new ArrayList<>(providers.size());
@@ -350,7 +390,8 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
       }
       int firstSize = firstWave > 0 && firstWave < ready.size() ? firstWave : ready.size();
 
-      Merge merge = new Merge();
+      Merge merge = new Merge(requiredScore);
+      boolean lateCheck = lateAnswerMillis > 0 && lateFlag != null;
       // Heimnetz ohne lokalen Treffer: nicht das ganze Budget auf langsame Dienste warten
       long deadline = System.currentTimeMillis() + (trustIntel ? Math.min(totalBudgetMillis, homeBudgetMillis) : totalBudgetMillis);
       IpLookupService intel = null;
@@ -365,19 +406,21 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
          if (intel != null && ready.size() > 1) {
             // Heimnetz: erst nur Intel fragen, die anderen erst bei Treffer, Fehler oder langsamer Antwort
             submit(completions, pending, List.of(intel), ip);
-            long hedgeAt = Math.min(deadline, System.currentTimeMillis() + INTEL_HEDGE_MILLIS);
-            int state = collect(completions, 1, merge, hedgeAt, 0, true);
+            long hedgeAt = Math.min(deadline, System.currentTimeMillis()
+                  + (lateCheck ? LATE_HEDGE_MILLIS : INTEL_HEDGE_MILLIS));
+            int state = collect(completions, 1, merge, hedgeAt, 0, true, Long.MAX_VALUE);
             if (state != COLLECT_SETTLED) {
                List<IpLookupService> others = new ArrayList<>(ready);
                others.remove(intel);
                submit(completions, pending, others, ip);
                int open = others.size() + (state == COLLECT_BUDGET ? 1 : 0);
-               collect(completions, open, merge, deadline, 0, true);
+               collect(completions, open, merge, deadline, 0, true, lateCheck ? 0L : Long.MAX_VALUE);
             }
             return new Round(merge.toResult(requiredScore), merge.complete(pending.size()));
          }
          submit(completions, pending, ready.subList(0, firstSize), ip);
-         int state = collect(completions, firstSize, merge, deadline, softMillis, trustIntel);
+         long strongFrom = lateCheck && !home ? System.currentTimeMillis() + lateAnswerMillis : Long.MAX_VALUE;
+         int state = collect(completions, firstSize, merge, deadline, softMillis, trustIntel, strongFrom);
          if (state == COLLECT_DONE && firstSize < ready.size()) {
             if (merge.answered == firstSize && merge.proxyScore == 0.0 && merge.hostingScore == 0.0) {
                merge.settledEarly();
@@ -385,18 +428,60 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
             } else {
                int rest = ready.size() - firstSize;
                submit(completions, pending, ready.subList(firstSize, ready.size()), ip);
-               collect(completions, rest, merge, deadline, 0, trustIntel);
+               collect(completions, rest, merge, deadline, 0, trustIntel, strongFrom);
             }
          }
       } catch (InterruptedException interrupted) {
          Thread.currentThread().interrupt();
       } finally {
-         for (Future<ProviderAnswer> future : pending) {
-            future.cancel(true);
+         if (lateCheck && merge.soft && merge.taken < pending.size() && !(trustIntel && merge.intelClean)) {
+            try {
+               finishLater(ip, key, completions, pending, merge, deadline);
+            } catch (java.util.concurrent.RejectedExecutionException closed) {
+               pending.forEach(future -> future.cancel(true));
+            }
+         } else {
+            pending.forEach(future -> future.cancel(true));
          }
       }
 
       return new Round(merge.toResult(requiredScore), merge.complete(pending.size()));
+   }
+
+   // Der Spieler ist schon drin: offene Antworten einsammeln, Ergebnis merken und bei einem Treffer melden
+   private void finishLater(String ip, String key, ExecutorCompletionService<ProviderAnswer> completions,
+         List<Future<ProviderAnswer>> pending, Merge before, long deadline) {
+      Merge merge = before.copy();
+      warmer.schedule(new Runnable() {
+         @Override
+         public void run() {
+            Future<ProviderAnswer> done;
+            while ((done = completions.poll()) != null) {
+               merge.taken++;
+               try {
+                  merge.add(done.get());
+               } catch (ExecutionException | InterruptedException failed) {
+                  // zaehlt als keine Antwort
+               }
+            }
+            if (merge.taken < pending.size() && System.currentTimeMillis() < deadline) {
+               warmer.schedule(this, LATE_POLL_MILLIS, TimeUnit.MILLISECONDS);
+               return;
+            }
+            pending.forEach(future -> future.cancel(true));
+            LookupResult full = merge.toResult(requiredScore);
+            remember(key, new Round(full, merge.answered >= pending.size()));
+            java.util.function.BiConsumer<String, java.util.Set<java.util.UUID>> listener = lateFlag;
+            if (listener != null && (full.proxy() || full.tor() || full.hosting())) {
+               lateFlags.incrementAndGet();
+               // Der Login kann noch laufen, zum Beispiel wegen eines Resourcepacks
+               java.util.Set<java.util.UUID> handled = ConcurrentHashMap.newKeySet();
+               for (long delay : LATE_CHECK_MILLIS) {
+                  warmer.schedule(() -> listener.accept(ip, handled), delay, TimeUnit.MILLISECONDS);
+               }
+            }
+         }
+      }, LATE_POLL_MILLIS, TimeUnit.MILLISECONDS);
    }
 
    @Override
@@ -410,6 +495,10 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
    }
 
    private static final long INTEL_HEDGE_MILLIS = 450L;
+   private static final long LATE_HEDGE_MILLIS = 100L;
+   private static final long LATE_POLL_MILLIS = 150L;
+   private static final long[] LATE_CHECK_MILLIS = {0L, 1_000L, 2_000L, 4_000L, 8_000L, 15_000L, 30_000L, 60_000L};
+   private final AtomicLong lateFlags = new AtomicLong();
    private static final int COLLECT_DONE = 0;
    private static final int COLLECT_SETTLED = 1;
    private static final int COLLECT_BUDGET = 2;
@@ -431,11 +520,18 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
     * cached only briefly.
     */
    private int collect(ExecutorCompletionService<ProviderAnswer> completions, int count,
-         Merge merge, long deadline, long softMillis, boolean trustIntel) throws InterruptedException {
+         Merge merge, long deadline, long softMillis, boolean trustIntel, long strongFrom)
+         throws InterruptedException {
       long softAt = softMillis > 0 ? System.currentTimeMillis() + softMillis : 0;
       int taken = 0;
       while (taken < count) {
          long now = System.currentTimeMillis();
+         // Ab hier reicht eine saubere Antwort eines Dienstes, der allein auch ablehnen koennte
+         if (now >= strongFrom && merge.strongClean && merge.proxyScore == 0.0 && merge.hostingScore == 0.0) {
+            merge.softSettled();
+            cleanSettles.incrementAndGet();
+            return COLLECT_SETTLED;
+         }
          long remaining = deadline - now;
          if (remaining <= 0) {
             budgetExceeded.incrementAndGet();
@@ -443,10 +539,16 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
          }
 
          long wait = softAt > 0 ? Math.min(remaining, Math.max(1, softAt - now)) : remaining;
+         if (merge.strongClean && strongFrom > now) {
+            wait = Math.min(wait, strongFrom - now);
+         }
          // Take answers in the order they arrive, so a slow provider never holds up a verdict
          // a fast one has already settled.
          Future<ProviderAnswer> completed = completions.poll(wait, TimeUnit.MILLISECONDS);
          if (completed == null) {
+            if (merge.strongClean && System.currentTimeMillis() >= strongFrom) {
+               continue;
+            }
             if (softAt > 0 && System.currentTimeMillis() >= softAt) {
                if (merge.answered >= 1 && merge.proxyScore == 0.0 && merge.hostingScore == 0.0) {
                   merge.softSettled();
@@ -460,6 +562,7 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
             return COLLECT_BUDGET;
          }
          taken++;
+         merge.taken++;
 
          ProviderAnswer answer;
          try {
@@ -507,7 +610,7 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
       if (result.proxy() || result.hosting()) {
          return flaggedTtlMillis;
       }
-      return round.complete()
+      return round.complete() && !emergency
             ? cleanTtlMillis
             : Math.min(cleanTtlMillis, INCOMPLETE_CLEAN_TTL_MILLIS);
    }
@@ -515,6 +618,9 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
    /** Accumulates provider answers into one verdict. */
    private static final class Merge {
 
+      private final double enough;
+      private int taken;
+      private boolean strongClean;
       private final LinkedHashSet<String> flaggedBy = new LinkedHashSet<>();
       private int answered;
       private int settledEarly;
@@ -532,6 +638,28 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
       private String lastFailure = "no provider answered";
       private boolean intelClean;
 
+      Merge(double enough) {
+         this.enough = enough;
+      }
+
+      Merge copy() {
+         Merge copy = new Merge(enough);
+         copy.taken = taken;
+         copy.answered = answered;
+         copy.resolved = resolved;
+         copy.tor = tor;
+         copy.proxyScore = proxyScore;
+         copy.hostingScore = hostingScore;
+         copy.flaggedBy.addAll(flaggedBy);
+         copy.countryCode = countryCode;
+         copy.countryName = countryName;
+         copy.ispVotes.putAll(ispVotes);
+         copy.ispSpelling.putAll(ispSpelling);
+         copy.asn = asn;
+         copy.connectionType = connectionType;
+         return copy;
+      }
+
       void add(ProviderAnswer answer) {
          LookupResult result = answer.result();
          if (!result.resolved()) {
@@ -545,6 +673,7 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
             intelClean = true;
          }
          double weight = answer.weight();
+         strongClean |= weight >= enough && !result.proxy() && !result.tor() && !result.hosting();
          if (result.proxy() || result.tor()) {
             proxyScore += weight;
             flaggedBy.add(answer.id());
@@ -667,6 +796,10 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
       return cache.hits();
    }
 
+   public long lateFlags() {
+      return lateFlags.get();
+   }
+
    /** Lookups that stopped at the time limit on one clean answer. */
    public long cleanSettles() {
       return cleanSettles.get();
@@ -717,6 +850,9 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
       }
 
       ShieldStorage.CachedVerdict verdict = stored.get();
+      if (distrusted(verdict.result())) {
+         return Optional.empty();
+      }
       cache.putWithExpiry(key, verdict.result(), verdict.expiresAt());
       sharedHits.incrementAndGet();
       return Optional.of(verdict.result());
@@ -728,7 +864,7 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
       for (java.util.Map.Entry<String, ShieldStorage.CachedVerdict> entry
             : source.preload().entrySet()) {
          ShieldStorage.CachedVerdict verdict = entry.getValue();
-         if (!verdict.isExpired()) {
+         if (!verdict.isExpired() && !distrusted(verdict.result())) {
             cache.putWithExpiry(entry.getKey(), verdict.result(), verdict.expiresAt());
             restored++;
          }
@@ -771,5 +907,6 @@ public final class FailoverLookupService implements LookupProvider, AutoCloseabl
    @Override
    public void close() {
       executor.shutdownNow();
+      warmer.shutdownNow();
    }
 }

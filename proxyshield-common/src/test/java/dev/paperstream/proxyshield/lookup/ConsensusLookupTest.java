@@ -214,6 +214,151 @@ class ConsensusLookupTest {
       }
    }
 
+   private final java.util.Queue<java.util.Set<java.util.UUID>> lateSets = new java.util.concurrent.ConcurrentLinkedQueue<>();
+
+   private FailoverLookupService strong(int lateMs, String first, String second, java.util.Queue<String> late) {
+      Map<String, Object> values = new LinkedHashMap<>();
+      values.put("api.mode", "consensus");
+      values.put("api.required-score", 1.5);
+      values.put("api.late-answer-ms", lateMs);
+      values.put("api.home-total-timeout-seconds", 3);
+      values.put("api.timeout-seconds", 3);
+      values.put("api.total-timeout-seconds", 3);
+      for (String id : List.of("paperstream", "zowi")) {
+         values.put("api.providers." + id + ".enabled", true);
+         values.put("api.providers." + id + ".url", baseUrl + ("zowi".equals(id) ? second : first) + "/{ip}");
+         values.put("api.providers." + id + ".weight", "/weak".equals("zowi".equals(id) ? second : first) ? 1.0 : 1.5);
+         values.put("api.providers." + id + ".proxy-fields", List.of("proxy"));
+         values.put("api.providers." + id + ".hosting-fields", List.of("hosting"));
+      }
+      FailoverLookupService service = new FailoverLookupService(platform, ShieldConfig.from(new MapConfigNode(values)), null, null);
+      service.onLateFlag((ip, handled) -> {
+         late.add(ip);
+         lateSets.add(handled);
+      });
+      return service;
+   }
+
+   private void answer(String path, long delay, boolean proxy) {
+      serve(path, exchange -> {
+         sleep(delay);
+         respond(exchange, 200, "{\"proxy\":" + proxy + ",\"hosting\":false}");
+      });
+   }
+
+   private static long millis(Runnable task) {
+      long started = System.nanoTime();
+      task.run();
+      return (System.nanoTime() - started) / 1_000_000;
+   }
+
+   private static void await(java.util.function.BooleanSupplier done) {
+      for (int i = 0; i < 60 && !done.getAsBoolean(); i++) {
+         sleep(50);
+      }
+      assertTrue(done.getAsBoolean());
+   }
+
+   @Test
+   @DisplayName("A slow Intel answer in a home network does not hold up the login, a late flag is reported")
+   void lateFlagInAHomeNetwork() {
+      answer("/slow", 900, true);
+      answer("/fast", 5, false);
+      java.util.Queue<String> late = new java.util.concurrent.ConcurrentLinkedQueue<>();
+      try (FailoverLookupService service = strong(200, "/slow", "/fast", late)) {
+         long took = millis(() -> assertFalse(service.lookup(IP, true).proxy()));
+         assertTrue(took < 600, "took " + took + " ms");
+         await(() -> !late.isEmpty());
+         assertEquals(IP, late.peek());
+         assertTrue(service.cached(IP).orElseThrow().proxy(), "the next login must be refused");
+      }
+   }
+
+   @Test
+   @DisplayName("Outside home networks one strong clean answer is enough after the limit")
+   void lateFlagInOtherNetworks() {
+      answer("/fast", 5, false);
+      answer("/slow", 900, true);
+      java.util.Queue<String> late = new java.util.concurrent.ConcurrentLinkedQueue<>();
+      try (FailoverLookupService service = strong(200, "/fast", "/slow", late)) {
+         long took = millis(() -> assertFalse(service.lookup(IP, false).proxy()));
+         assertTrue(took >= 190 && took < 700, "took " + took + " ms");
+         await(() -> !late.isEmpty());
+         assertTrue(service.cached(IP).orElseThrow().proxy());
+         // Wer noch beitritt, wird bei den naechsten Durchgaengen gefunden, jeder aber nur einmal behandelt
+         await(() -> lateSets.size() >= 2);
+         assertTrue(late.stream().allMatch(IP::equals));
+         assertEquals(1, lateSets.stream().map(System::identityHashCode).distinct().count());
+      }
+   }
+
+   @Test
+   @DisplayName("A second answer inside the limit still counts before the login")
+   void answersInsideTheLimitCount() {
+      answer("/fast", 5, false);
+      answer("/second", 80, true);
+      java.util.Queue<String> late = new java.util.concurrent.ConcurrentLinkedQueue<>();
+      try (FailoverLookupService service = strong(600, "/fast", "/second", late)) {
+         assertTrue(service.lookup(IP, false).proxy());
+         assertTrue(late.isEmpty());
+      }
+   }
+
+   @Test
+   @DisplayName("A clean late answer reports nothing and is kept as a full result")
+   void cleanLateAnswerIsSilent() {
+      answer("/fast", 5, false);
+      answer("/slow", 500, false);
+      java.util.Queue<String> late = new java.util.concurrent.ConcurrentLinkedQueue<>();
+      try (FailoverLookupService service = strong(100, "/fast", "/slow", late)) {
+         assertFalse(service.lookup(IP, false).proxy());
+         sleep(1200);
+         assertTrue(late.isEmpty());
+         assertEquals(0, service.lateFlags());
+         assertFalse(service.cached(IP).orElseThrow().proxy());
+      }
+   }
+
+   @Test
+   @DisplayName("A request cancelled by the plugin does not count as an outage of the provider")
+   void cancelledRequestsDoNotTripTheBreaker() {
+      answer("/fast", 130, false);
+      answer("/slow", 2000, false);
+      java.util.Queue<String> late = new java.util.concurrent.ConcurrentLinkedQueue<>();
+      try (FailoverLookupService service = strong(200, "/fast", "/slow", late)) {
+         for (int i = 1; i <= 6; i++) {
+            assertFalse(service.lookup("203.0.113." + i, true).proxy());
+         }
+         sleep(100);
+         for (IpLookupService provider : service.providers()) {
+            assertFalse(provider.tripped(), provider.id());
+            assertEquals(0, provider.failureCount(), provider.id());
+         }
+      }
+   }
+
+   @Test
+   @DisplayName("A clean answer of a weak provider is not enough")
+   void weakProvidersCannotClearAnAddress() {
+      answer("/weak", 5, false);
+      answer("/slow", 700, true);
+      java.util.Queue<String> late = new java.util.concurrent.ConcurrentLinkedQueue<>();
+      try (FailoverLookupService service = strong(100, "/weak", "/slow", late)) {
+         assertTrue(service.lookup(IP, false).proxy());
+      }
+   }
+
+   @Test
+   @DisplayName("late-answer-ms 0 waits for the whole wave")
+   void lateAnswersCanBeSwitchedOff() {
+      answer("/fast", 5, false);
+      answer("/slow", 700, true);
+      java.util.Queue<String> late = new java.util.concurrent.ConcurrentLinkedQueue<>();
+      try (FailoverLookupService service = strong(0, "/fast", "/slow", late)) {
+         assertTrue(service.lookup(IP, false).proxy());
+      }
+   }
+
    private static void sleep(long millis) {
       try {
          Thread.sleep(millis);

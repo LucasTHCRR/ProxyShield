@@ -232,7 +232,7 @@ public final class CheckEngine {
             return CheckVerdict.deny(CheckVerdict.Reason.HOSTING,
                   "hosting network " + network.asnName() + " (no provider answered)", result);
          }
-         if (config.failClosed()) {
+         if (config.failClosed() && !lookups.suspended()) {
             return CheckVerdict.deny(CheckVerdict.Reason.LOOKUP_FAILED, result.failureReason(),
                   result);
          }
