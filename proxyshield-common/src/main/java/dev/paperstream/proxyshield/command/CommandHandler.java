@@ -961,6 +961,12 @@ public final class CommandHandler {
          send(sender, "doctor-dry-run");
          problems++;
       }
+      var emergency = core.emergencyNow();
+      if (emergency.any()) {
+         send(sender, "doctor-emergency", of("until", java.time.Instant.ofEpochSecond(emergency.expires()).toString(),
+               "what", emergency.describe()));
+      }
+      send(sender, config.remoteEmergency() ? "doctor-remote-on" : "doctor-remote-off");
       if (config.failClosed()) {
          send(sender, "doctor-fail-closed");
       }

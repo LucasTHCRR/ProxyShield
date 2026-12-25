@@ -295,6 +295,9 @@ public final class Messages {
       m.put("doctor-providers-tripped", "&c✖ &7Providers paused after errors: &f{ids}");
       m.put("doctor-providers-ok", "&a✔ &7{count} providers ready.");
       m.put("doctor-dry-run", "&e! &7Dry run is on: nobody is kicked.");
+      m.put("doctor-emergency", "&e! &7PaperStream emergency switch until &f{until}&7: {what}");
+      m.put("doctor-remote-on", "&a✔ &7PaperStream may step in during an emergency (remote-emergency).");
+      m.put("doctor-remote-off", "&7- The PaperStream emergency switch is not allowed (remote-emergency).");
       m.put("doctor-fail-closed", "&e! &7fail-closed is on: players are refused when no provider answers.");
       m.put("doctor-fast-admit", "&e! &7fast-admit is &f{mode}&7: during waves home networks are let in without a lookup.");
       m.put("doctor-result-ok", "&aEverything looks fine.");
