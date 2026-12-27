@@ -361,8 +361,16 @@ public final class ProviderDefinition {
       return nestedByIp;
    }
 
+   public ProviderDefinition withHost(String from, String to) {
+      return toBuilder(urlTemplate.replaceFirst("://" + java.util.regex.Pattern.quote(from), "://" + to)).build();
+   }
+
    public Builder toBuilder() {
-      Builder builder = new Builder(id, urlTemplate);
+      return toBuilder(urlTemplate);
+   }
+
+   private Builder toBuilder(String template) {
+      Builder builder = new Builder(id, template);
       builder.format = format;
       builder.keyStyle = keyStyle;
       builder.keyHeader = keyHeader;
