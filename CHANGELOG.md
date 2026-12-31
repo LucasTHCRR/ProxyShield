@@ -1,29 +1,76 @@
 # Changelog
 
-## Unreleased
+## 3.3.0-RELEASE
+
+- Aegis bot protection built in (still beta, off by default, turn on with `aegis.enabled`, needs PacketEvents, not on Sponge).
+- bStats for BungeeCord and Velocity.
+- `updates.auto-update` is now on by default.
+- Logins no longer wait for the slowest provider. After 200 ms one clean answer from a strong provider lets the player
+  in, the rest is checked in the background, and if something turns up the player is kicked a moment later. Set
+  `api.late-answer-ms: 0` to get the old behaviour back.
+- In a home network the second provider now steps in after 100 ms instead of 450 ms when PaperStream Intel is slow.
+- Only PaperStream Intel and zowi are on by default. The other providers are still there, but they refused real players
+  now and then. Your own config is not touched.
+- Connections to the providers stay open, so there is no new handshake for every login.
+- PaperStream Intel has two servers, Germany and New York. The plugin now measures both shortly after the start and then every six hours
+  and asks the faster one. If it stops answering, the login goes to the other one right away.
+- The plugin starts faster, the lists are read next to the rest of the start-up.
+- If the Intel database and its signature do not fit together, the plugin tries again right away and then every 10
+  minutes. Before, it waited four hours.
+- New emergency switch. If a provider goes wrong and refuses real players, PaperStream can turn it off, lower its weight,
+  move Intel lookups to the second server or pause refusing, for 24 hours at most. The file is signed, your config stays
+  as it is and `/proxyshield doctor` shows it. `remote-emergency: false` turns the whole thing off.
+- The code moved to the package `dev.paperstream.proxyshield`. Plugins that use `ProxyShieldApi.lookup` or `cached` need
+  the new import, the other calls still work under the old name.
+
+## 3.2.0-RELEASE
+
+ProxyShield now carries a signed local copy of the PaperStream Intel database, so most players are decided on your server without any key or request. Logins and start-up are much faster, and in our runs of the open mc-antivpn-bench not a single real player was refused.
 
 ### Added
 
-- **Appeal codes.** A refused player sees a short code on the kick screen ("PS-K7QM2"). A staff member enters
-  `/proxyshield allow <code> [minutes]` and the address is let through for a while (default 60 minutes). It shows up on
-  the whitelist with the reason "appeal <code>" and removes itself. Codes live in memory, the `appeal` section of the
-  config switches them off or changes the times. Blacklisted and bogon addresses get no code.
-- **`api.clean-settle-ms`** (off by default): an address in a home or mobile network can be let through after this
-  many milliseconds on one clean answer. Measured: real players log in about a fifth faster, but open proxies in home
-  networks are found less often, so it stays off unless you choose it.
-- **`/proxyshield fpreport <player|ip>`** builds an anonymous report for a wrongly blocked player:
-  version, verdict, network class, country, AS number, score, whether a list matched and what every
-  provider said. It contains neither the address nor the player name. There is an issue template for
-  it ("Wrongly blocked player").
+- **Local PaperStream Intel database.** The plugin keeps a signed copy of the PaperStream Intel data
+  and refreshes it once a day. VPN, Tor, proxy and hosting addresses are refused right away, without
+  a request to any service.
+- **Bedrock players are checked.** Geyser/Floodgate hands the server the real address of a Bedrock
+  player, so `whitelist.bedrock-players` is now `false`. A Geyser server that shows up with its own
+  address instead can be added to `whitelist.geyser-addresses`. Existing configs are switched over
+  once, with a note in the console.
+- **Appeal codes.** A refused player sees a short code like `PS-7F3A` on the kick screen. Staff let
+  them in with `/proxyshield allow <code> [minutes]`, no address lookup needed.
+- **Plain reasons on the kick screen**, for example "datacenter network (Hetzner Online GmbH)" or
+  "Tor network". The technical reason is still available as `{detail}`.
+- **`/proxyshield doctor`** checks the setup: Intel database, lists and every provider, including
+  providers that only fail.
+- **`/proxyshield explain <player|ip>`** walks through one verdict step by step.
+- **`/proxyshield ping`** asks every provider once and shows its response time.
+- **Weekly report** to the Discord webhook: joins checked, players refused and providers that
+  failed. The numbers survive restarts. Set `discord.weekly-report: false` to turn it off.
+- **Learning phase**, off by default: with `detection.learn-hours` set, nobody is kicked for that
+  many hours after the first start, and the console says afterwards how many would have been.
+- `/proxyshield check` shows the network operator and the full country name.
+- **`/proxyshield fpreport`** and an issue template for players who were wrongly blocked.
+- **`api.clean-settle-ms`**, off by default: an address in a home network can be let through on one
+  clean answer after this many milliseconds. Faster logins, but fewer proxies in home networks found.
+- **Java 17.** The jar now also runs on Paper 1.18 to 1.20.
 
 ### Changed
 
-- **Runs on Java 17 now**, so the same jar also works on Paper, Purpur and Folia 1.18 to 1.20 (it needed Java 21 and
-  Minecraft 1.21 before). The shared code is checked against the Java 17 library; tested on Paper 1.18.2 and 1.20.4
-  (Java 17): start-up, lists, network feed and `/proxyshield check`. `api-version` in the plugin descriptor is 1.18.
-- The start-up log now tells once that the optional reporting to PaperStream Intel is off and how to turn it on.
-- Config comment for the Zowi provider: the keyless limit is now 250 requests a minute per address (was 150).
-  The built-in limit of 120 a minute stays as it was.
+- **Faster logins.** Home networks ask PaperStream Intel first and the other services only when it
+  is needed. If the Intel quota runs out during a rush, home networks with nothing against them are
+  decided from local data instead of waiting for slow services.
+- **Faster start.** The network feed and the Intel database load in the background, and nothing is
+  downloaded at start while the cached copies are still fresh.
+- **Fewer false positives.** Public lists contain datacenter ranges that reach into home networks.
+  An address in a home network that PaperStream Intel does not flag is no longer refused by a list
+  alone. Zowi alone no longer refuses, and hosting votes do not refuse in home networks.
+- Reverse DNS starts together with the lookup, waits at most 150 ms after the providers and skips a
+  resolver that stopped answering.
+- Home networks wait at most one second for slow providers.
+- freeipapi uses its new address. ipapi.is is only asked with a key, because without one it no
+  longer returns any proxy or hosting field.
+- Timeouts are shorter, and a provider that failed is retried with a single request before it is
+  used again.
 
 ## 3.1.0-RELEASE
 

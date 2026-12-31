@@ -39,7 +39,8 @@ public final class ConfigMigration {
          1, "config-history/1.yml",
          2, "config-history/2.yml",
          3, "config-history/3.yml",
-         4, "config.yml");
+         4, "config-history/4.yml",
+         5, "config.yml");
 
    private static final Pattern FAST_ADMIT_AUTO = Pattern.compile("(?m)^(\\s+fast-admit:\\s*)\"?auto\"?[ \\t]*$");
 
