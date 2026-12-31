@@ -77,7 +77,9 @@ public final class BungeeMain extends Plugin implements Listener {
     * there is nothing to report to, and starting anyway would only produce errors in the log.
     */
    private void startMetrics() {
-      int id = core.config().metricsPluginId();
+      int id = core.config().metricsPluginId() > 0
+            ? core.config().metricsPluginId()
+            : MetricsData.BUNGEE_PLUGIN_ID;
       if (!core.config().metricsEnabled() || id <= 0) {
          return;
       }

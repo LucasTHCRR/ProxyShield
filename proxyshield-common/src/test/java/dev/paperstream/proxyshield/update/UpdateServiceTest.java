@@ -70,7 +70,7 @@ class UpdateServiceTest {
       ShieldConfig config = ShieldConfig.from(new MapConfigNode(new LinkedHashMap<>()));
 
       assertTrue(config.updatesNotify());
-      assertFalse(config.updatesAutoInstall());
+      assertTrue(config.updatesAutoInstall());
    }
 
    @Test

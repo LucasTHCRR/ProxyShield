@@ -35,6 +35,8 @@ public final class MetricsData {
 
    /** The bStats id of the Bukkit project, used by the Paper, Folia and Spigot builds. */
    public static final int BUKKIT_PLUGIN_ID = 33736;
+   public static final int BUNGEE_PLUGIN_ID = 36403;
+   public static final int VELOCITY_PLUGIN_ID = 36394;
 
    private MetricsData() {
    }
