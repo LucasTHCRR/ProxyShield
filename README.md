@@ -126,6 +126,11 @@ address.
 
 ---
 
+## Bot protection (beta)
+
+ProxyShield ships with [Aegis](https://github.com/AegisAntiBot/aegis): join checks during bot attacks and a map captcha.
+It is off by default. Install PacketEvents, set `aegis.enabled: true` and restart. Not available on Sponge.
+
 ## Getting started
 
 1. Drop the jar into `plugins/` (`mods/` on Sponge) and start the server once.
@@ -138,23 +143,28 @@ positives before they hit real players.
 
 ### Providers and scoring
 
-Enable a service by name. The fifteen listed as free need no key at all:
+Out of the box only PaperStream Intel and zowi are on. Enable more by name, the fifteen listed as free
+need no key at all:
 
 ```yaml
 api:
   mode: consensus          # or failover
   required-score: 1.5
   providers:
-    ip-api:     { enabled: true, weight: 1.0 }
-    blackbox:   { enabled: true, weight: 1.0 }
-    ipapi-is:   { enabled: true, weight: 1.5 }
-    proxycheck: { enabled: false, weight: 2.0, key: "" }
+    paperstream: { enabled: true, weight: 1.5 }
+    zowi:        { enabled: true, weight: 1.5 }
+    blackbox:    { enabled: false, weight: 0.6 }
+    proxycheck:  { enabled: false, weight: 2.0, key: "" }
 ```
 
 In consensus mode every enabled provider is asked at once and the weights of those flagging the
 address are added up. At `required-score: 1.5` a single strong provider is enough, or any two weaker
 ones, or one weak provider plus a reverse DNS hit. Raise it to 2.5 if you would rather miss a VPN
 than kick a real player; lower it to 1.0 to block on any single hit.
+
+A login does not wait for the slowest service. After 200 ms one clean answer from a strong provider
+lets the player in. The rest is still checked, and if a later answer flags the address the player is
+kicked a moment later. `late-answer-ms: 0` waits for all of them.
 
 This does not multiply your quota the way it looks. Answers are cached (IPv6 folded to its /64),
 simultaneous logins from one address share one lookup, the fan-out stops the moment the score is
@@ -187,6 +197,20 @@ id. No player names, no UUIDs, no server address. The service keeps them for 14 
 how many servers an address showed up; from 3 servers it votes "proxy" for everybody.
 `/proxyshield reporting` shows the state and `/proxyshield reporting forget` deletes everything that
 was sent. Details are in the [privacy policy](https://paperstream.dev/datenschutz).
+
+There are two Intel servers, `intel.paperstream.dev` and `us-intel.paperstream.dev`. ProxyShield measures both and uses
+the faster one, and it switches when that one stops answering. If your firewall only lets known hosts through, allow
+both.
+
+### Emergency switch
+
+If a provider breaks and suddenly refuses real players everywhere, PaperStream can step in without a plugin update.
+The plugin looks for a small signed file every 5 minutes. That file can switch a provider off, lower its weight, send
+PaperStream Intel lookups to the second server, or pause refusing so detections are only reported. Nothing else is
+possible, your `config.yml` is never touched, and your own blacklist keeps working. It ends by itself after 24 hours at
+most, shows up in the console and in `/proxyshield doctor`.
+
+Don't want that? Set `remote-emergency: false` and the file is not even requested.
 
 ### Country filtering
 
@@ -339,8 +363,10 @@ LookupResult result = ProxyShieldApi.lookup(address);   // blocking, async only
 boolean regular = ProxyShieldApi.isTrusted(uuid);
 ```
 
-`de.lucasthcr.bridgesave.proxyshield.api.ProxyShieldApi` is read-only: it answers questions, it never
-changes a verdict or disconnects anybody.
+`dev.paperstream.proxyshield.api.ProxyShieldApi` is read-only: it answers questions, it never
+changes a verdict or disconnects anybody. Up to 3.2.0 the package was
+`de.lucasthcr.bridgesave.proxyshield.api`. The old name still answers the yes/no questions, `lookup` and `cached` need the
+new import.
 
 ### Language
 

@@ -26,6 +26,7 @@ import dev.paperstream.proxyshield.check.CheckVerdict;
 import dev.paperstream.proxyshield.check.ConnectionLimiter;
 import dev.paperstream.proxyshield.check.JoinHeuristics;
 import dev.paperstream.proxyshield.check.TrustStore;
+import dev.paperstream.proxyshield.config.ConfigNode;
 import dev.paperstream.proxyshield.config.ConfigMigration;
 import dev.paperstream.proxyshield.config.ShieldConfig;
 import dev.paperstream.proxyshield.list.AsnFeed;
@@ -33,6 +34,7 @@ import dev.paperstream.proxyshield.list.ListManager;
 import dev.paperstream.proxyshield.lookup.LookupResult;
 import dev.paperstream.proxyshield.message.Messages;
 import dev.paperstream.proxyshield.lookup.FailoverLookupService;
+import dev.paperstream.proxyshield.net.EmergencySwitch;
 import dev.paperstream.proxyshield.net.IntelDatabase;
 import dev.paperstream.proxyshield.net.NetworkData;
 import dev.paperstream.proxyshield.net.ManagedIpList;
@@ -84,6 +86,8 @@ public final class ProxyShieldCore {
    private final NetworkData networks;
    private final IntelDatabase intel;
    private final java.util.concurrent.atomic.AtomicBoolean intelBusy = new java.util.concurrent.atomic.AtomicBoolean();
+   private final EmergencySwitch emergency;
+   private volatile EmergencySwitch.Measures applied = EmergencySwitch.Measures.NONE;
    private final SightingReporter reporter;
    private final UpdateService updates;
    private final Set<UUID> restricted = ConcurrentHashMap.newKeySet();
@@ -101,6 +105,10 @@ public final class ProxyShieldCore {
    private volatile boolean running;
 
    public ProxyShieldCore(Platform platform) {
+      this(platform, new EmergencySwitch(platform));
+   }
+
+   ProxyShieldCore(Platform platform, EmergencySwitch emergency) {
       this.platform = platform;
       this.lists = new ListManager(platform);
       this.whitelist = new ManagedIpList(platform.dataFolder().resolve("whitelist.txt"));
@@ -111,6 +119,7 @@ public final class ProxyShieldCore {
       this.asnFeed = new AsnFeed(platform);
       this.networks = new NetworkData(platform);
       this.intel = new IntelDatabase(platform);
+      this.emergency = emergency;
       this.reporter = new SightingReporter(platform, () -> config);
       this.updates = new UpdateService(platform, () -> config);
    }
@@ -122,12 +131,19 @@ public final class ProxyShieldCore {
       ConfigMigration.run(platform);
       config = ShieldConfig.from(platform.loadConfig());
       config.warnings().forEach(platform::warn);
+      // Listen nebenher lesen, der Rest des Starts wartet am Ende nur noch auf das Ergebnis
+      Thread listLoader = new Thread(() -> lists.loadFromDisk(config.activeListSources()), "ProxyShield-lists");
+      listLoader.setDaemon(true);
+      listLoader.start();
       appeals = new AppealStore(config.appealCodeMinutes() * 60_000L);
       messages = Messages.load(platform, config.language());
 
       storage = StorageFactory.create(platform, config);
       trust = new TrustStore(storage);
-      lookups = new FailoverLookupService(platform, config, null, storage);
+      emergency.loadFromDisk();
+      applied = emergencyNow();
+      lookups = new FailoverLookupService(platform, config, null, storage, applied);
+      lookups.onLateFlag((ip, handled) -> platform.runAsync(() -> recheckOnlinePlayers(ip, handled)));
       reverseDns = newReverseDns(config);
       webhook = new DiscordWebhook(platform, config);
       commands = new CommandActions(platform, config);
@@ -163,22 +179,51 @@ public final class ProxyShieldCore {
                + ", delay=" + config.flagCommandDelaySeconds() + "s.");
       }
 
+      try {
+         listLoader.join();
+      } catch (InterruptedException interrupted) {
+         Thread.currentThread().interrupt();
+      }
       running = true;
-      lists.loadFromDisk(config.activeListSources());
       platform.runAsync(this::initialRefresh);
       platform.runAsyncTimer(this::heartbeat, HEARTBEAT_SECONDS);
+      announceEmergency(EmergencySwitch.Measures.NONE);
+      platform.runAsync(this::emergencyTick);
+      platform.runAsyncTimer(this::emergencyTick, 60);
       platform.runAsyncTimer(reporter::tick, 60);
       platform.runAsyncTimer(updates::tick, 60);
       announceReporting(config);
 
       ProxyShieldApi.bind(this);
+      startAegis();
       platform.info("ProxyShield " + platform.version() + " enabled on " + platform.name() + " in "
             + (System.nanoTime() - startedNanos) / 1_000_000L + " ms (protection from cache: "
             + lists.ranges().rangeCount() + " list ranges, PaperStream Intel loading in the background).");
    }
 
+   private Runnable aegisStop;
+
+   private void startAegis() {
+      ConfigNode node = platform.loadConfig();
+      if (!node.getBoolean("aegis.enabled", false)) {
+         return;
+      }
+      try {
+         Class.forName("com.github.retrooper.packetevents.PacketEvents");
+         aegisStop = dev.paperstream.proxyshield.aegis.AegisBridge.start(platform, node);
+      } catch (ClassNotFoundException missing) {
+         platform.warn("Aegis needs the PacketEvents plugin, bot protection is off.");
+      } catch (Throwable failed) {
+         platform.error("Aegis could not be started", failed);
+      }
+   }
+
    public void shutdown() {
       running = false;
+      if (aegisStop != null) {
+         aegisStop.run();
+         aegisStop = null;
+      }
       ProxyShieldApi.unbind();
       platform.cancelTasks();
 
@@ -274,7 +319,63 @@ public final class ProxyShieldCore {
 
    private void rebuildEngine() {
       engine = new CheckEngine(config, lists, lookups, whitelist, blacklist, reverseDns, trust,
-            heuristics).withAsnFeed(asnFeed::contains).withNetworkData(networks).withIntel(intel);
+            heuristics).withAsnFeed(asnFeed::contains).withNetworkData(networks)
+            .withIntel(applied.intelDisabled() ? null : intel);
+   }
+
+   private void rebuildLookups(ShieldConfig current) {
+      FailoverLookupService previous = lookups;
+      FailoverLookupService fresh = new FailoverLookupService(platform, current, previous, storage, applied);
+      fresh.onLateFlag((ip, handled) -> platform.runAsync(() -> recheckOnlinePlayers(ip, handled)));
+      lookups = fresh;
+      previous.close();
+   }
+
+   /** Aktiver Notfall-Eingriff, leer wenn der Admin ihn in der Config verbietet. */
+   public EmergencySwitch.Measures emergencyNow() {
+      return config.remoteEmergency() ? emergency.active() : EmergencySwitch.Measures.NONE;
+   }
+
+   private void emergencyTick() {
+      if (!running) {
+         return;
+      }
+      if (config.remoteEmergency() && emergency.due()) {
+         emergency.refresh();
+      }
+      syncEmergency();
+   }
+
+   private synchronized void syncEmergency() {
+      EmergencySwitch.Measures now = emergencyNow();
+      EmergencySwitch.Measures before = applied;
+      if (!running || now.equals(before)) {
+         return;
+      }
+      applied = now;
+      if (!now.sameProviders(before)) {
+         rebuildLookups(config);
+         rebuildEngine();
+      }
+      announceEmergency(before);
+   }
+
+   private void announceEmergency(EmergencySwitch.Measures before) {
+      if (applied.any() && !applied.equals(before)) {
+         platform.warn("PaperStream emergency switch active until " + java.time.Instant.ofEpochSecond(applied.expires())
+               + ": " + applied.describe() + ". config.yml is not changed. Set remote-emergency: false to refuse this.");
+      } else if (!applied.any() && before.any()) {
+         platform.info("PaperStream emergency switch is over, your config.yml applies again.");
+      }
+   }
+
+   // Eigene Blacklist und Limit pro Adresse gelten auch im Notfall weiter
+   private boolean enforced(ShieldConfig current, CheckVerdict verdict) {
+      if (!verdict.blocked() || dryRunNow(current)) {
+         return false;
+      }
+      return !emergencyNow().monitorOnly() || verdict.reason() == CheckVerdict.Reason.BLACKLISTED
+            || verdict.reason() == CheckVerdict.Reason.CONNECTION_LIMIT;
    }
 
    /** Re-reads config.yml and rebuilds everything derived from it. */
@@ -294,9 +395,10 @@ public final class ProxyShieldCore {
 
       // Rebuilt because providers, weights and cache sizing all come from config - but the
       // cached answers carry over, so a reload no longer costs a fresh round of provider quota.
-      FailoverLookupService previousLookups = lookups;
-      lookups = new FailoverLookupService(platform, updated, previousLookups, storage);
-      previousLookups.close();
+      EmergencySwitch.Measures before = applied;
+      applied = emergencyNow();
+      rebuildLookups(updated);
+      announceEmergency(before);
 
       ReverseDns previousDns = reverseDns;
       reverseDns = newReverseDns(updated);
@@ -327,12 +429,16 @@ public final class ProxyShieldCore {
     * @return how many players were actually disconnected
     */
    public int recheckOnlinePlayers() {
+      return recheckOnlinePlayers(null, null);
+   }
+
+   private int recheckOnlinePlayers(String onlyIp, java.util.Set<UUID> handled) {
       ShieldConfig current = config;
       int disconnected = 0;
 
       for (ShieldPlayer player : platform.onlinePlayers()) {
          String ip = player.ip();
-         if (ip == null) {
+         if (ip == null || onlyIp != null && !(onlyIp.equals(ip) && handled.add(player.uuid()))) {
             continue;
          }
 
@@ -344,7 +450,7 @@ public final class ProxyShieldCore {
             continue;
          }
 
-         boolean enforced = verdict.blocked() && !dryRunNow(current);
+         boolean enforced = enforced(current, verdict);
          statistics.record(verdict, enforced);
 
          if (verdict.blocked()) {
@@ -497,7 +603,7 @@ public final class ProxyShieldCore {
                "internal error", LookupResult.UNKNOWN);
       }
 
-      boolean enforced = verdict.blocked() && !dryRunNow(current);
+      boolean enforced = enforced(current, verdict);
       statistics.record(verdict, enforced);
       // On a proxy the player can instead be fenced into the allowed backends.
       boolean fenced = enforced && uuid != null && platform.proxy()

@@ -132,6 +132,7 @@ public final class ShieldConfig {
    private final boolean apiIntelSettlesHome;
    private final int apiHomeTotalTimeoutMillis;
    private final int apiCleanSettleMillis;
+   private final int apiLateAnswerMillis;
    private final boolean appealEnabled;
    private final int appealCodeMinutes;
    private final int appealAllowMinutes;
@@ -158,6 +159,7 @@ public final class ShieldConfig {
    private final int intelBlockScore;
    private final boolean intelVerify;
    private final boolean updatesNotify;
+   private final boolean remoteEmergency;
    private final boolean updatesAutoInstall;
    private final boolean reportingEnabled;
    private final String reportingUrl;
@@ -310,6 +312,7 @@ public final class ShieldConfig {
       this.apiIntelSettlesHome = node.getBoolean("api.intel-settles-home", true);
       this.apiHomeTotalTimeoutMillis = clamp((int) Math.round(node.getDouble("api.home-total-timeout-seconds", 1.0) * 1000), 200, 120_000);
       this.apiCleanSettleMillis = clamp(node.getInt("api.clean-settle-ms", 0), 0, 5000);
+      this.apiLateAnswerMillis = clamp(node.getInt("api.late-answer-ms", 200), 0, 5000);
       this.appealEnabled = node.getBoolean("appeal.enabled", true);
       this.appealCodeMinutes = clamp(node.getInt("appeal.code-minutes", 180), 5, 10080);
       this.appealAllowMinutes = clamp(node.getInt("appeal.allow-minutes", 60), 1, 10080);
@@ -339,8 +342,9 @@ public final class ShieldConfig {
       this.intelMaxAgeHours = clamp(node.getInt("detection.intel.max-age-hours", 72), 6, 720);
       this.intelBlockScore = clamp(node.getInt("detection.intel.block-score", 80), 50, 101);
       this.intelVerify = node.getBoolean("detection.intel.verify-signature", true);
+      this.remoteEmergency = node.getBoolean("remote-emergency", true);
       this.updatesNotify = node.getBoolean("updates.notify", true);
-      this.updatesAutoInstall = node.getBoolean("updates.auto-update", false);
+      this.updatesAutoInstall = node.getBoolean("updates.auto-update", true);
       this.reportingEnabled = node.getBoolean("reporting.enabled", false);
       String reportingTarget = node.getString("reporting.url", "https://intel.paperstream.dev").trim();
       this.reportingUrl = reportingTarget.endsWith("/")
@@ -963,6 +967,10 @@ public final class ShieldConfig {
       return appealAllowMinutes;
    }
 
+   public int apiLateAnswerMillis() {
+      return apiLateAnswerMillis;
+   }
+
    /** After this many milliseconds an address in a home network is let through on one clean answer. 0 = off (default). */
    public int apiCleanSettleMillis() {
       return apiCleanSettleMillis;
@@ -1003,6 +1011,10 @@ public final class ShieldConfig {
    }
 
    /** Whether the console is told about newer versions. */
+   public boolean remoteEmergency() {
+      return remoteEmergency;
+   }
+
    public boolean updatesNotify() {
       return updatesNotify;
    }

@@ -3,3 +3,4 @@ version: ${project.version}
 main: dev.paperstream.proxyshield.bungee.BungeeMain
 author: LucasTHCR
 description: Anti-VPN and anti-proxy protection with country filtering, webhook alerts and a silent mode.
+softDepends: [packetevents]

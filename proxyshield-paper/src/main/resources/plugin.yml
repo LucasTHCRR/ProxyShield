@@ -7,7 +7,7 @@ description: Anti-VPN and anti-proxy protection for Paper, Purpur and Spigot, wi
 folia-supported: true
 
 # Optional: the placeholder expansion registers itself when PlaceholderAPI is installed.
-softdepend: [PlaceholderAPI]
+softdepend: [PlaceholderAPI, packetevents]
 
 commands:
   proxyshield:

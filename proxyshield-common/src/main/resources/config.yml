@@ -8,7 +8,7 @@
 
 # Marks which release wrote this file. On an update, ProxyShield adds only the options
 # that release brought and never puts back anything you deleted. Do not edit.
-version: 4
+version: 5
 
 settings:
   # Which message file to use. "en" loads messages_en.yml, "de" loads messages_de.yml.
@@ -409,6 +409,13 @@ api:
   # slower one. Only switch it on if login speed matters more to you than that. 0 = off.
   clean-settle-ms: 0
 
+  # A login does not have to wait for the slowest provider. After this many milliseconds one clean answer
+  # from a provider that could refuse the address on its own (weight at least required-score) is enough.
+  # The other answers are still collected in the background, and if one of them flags the address,
+  # the player is kicked a moment later. In a home network PaperStream Intel is asked alone first and the
+  # others join in after 100 ms. 0 = the login waits for the whole first wave.
+  late-answer-ms: 200
+
   # Per request timeout, and the ceiling for the whole lookup stage of one login, in seconds
   # (decimals allowed). Whatever has answered by then decides; nobody waits longer than this.
   # A provider that times out or answers 429 is paused at once and tried again with one request.
@@ -465,28 +472,28 @@ api:
     # without a key, which is plenty with staged lookups. Run by Zowi (api.zowi.gay).
     zowi:
       enabled: true
-      weight: 1.0
+      weight: 1.5
       key: ""
 
     # Proxy, VPN, Tor, cloud and Spamhaus data. Free and unlimited. Also lists hosting and cloud
     # ranges, so it only counts a little: two weak providers alone cannot reach required-score.
     blackbox:
-      enabled: true
+      enabled: false
       weight: 0.6
 
     # Plain true/false answer. Wrong now and then, so it only counts a little.
     ip-check:
-      enabled: true
+      enabled: false
       weight: 0.6
 
     iplocate:
-      enabled: true
+      enabled: false
       weight: 1.5
       key: ""
 
     # Fast and keyless, no wrong blocks in the public benchmark.
     ipquery:
-      enabled: true
+      enabled: false
       weight: 1.0
 
     # The classic. HTTPS only on paid plans, hence plain http, and the free use is non-commercial
@@ -710,12 +717,28 @@ storage:
 #  every 12 hours to Modrinth, Hangar and Codeberg, nothing about your server
 #  is sent. auto-update: Paper, Folia and Spigot only. Downloads the new jar
 #  into the update folder (plugins/update), where the server applies it on the
-#  next restart. The running jar is never modified. OFF by default.
+#  next restart. The running jar is never modified. ON by default.
 #  /proxyshield update checks on demand, /proxyshield update install stages.
 # ============================================================================
 updates:
   notify: true
-  auto-update: false
+  auto-update: true
+
+# ============================================================================
+#  Emergency switch
+#
+#  If a provider breaks and suddenly refuses real players everywhere, PaperStream can step in
+#  without a plugin update. The plugin looks for a small signed file every 5 minutes. It can do
+#  four things and nothing else:
+#    - switch a provider off ("paperstream" includes the local Intel database)
+#    - lower the weight of a provider
+#    - send PaperStream Intel lookups to its second server
+#    - pause refusing, so detections are only reported (your blacklist and the limiter stay on)
+#  Every step ends by itself after 24 hours at most, is written to the console and shown in
+#  /proxyshield doctor. This file is never changed. The request carries no data about your server.
+#  false = PaperStream can not change anything here, and the file is not even requested.
+# ============================================================================
+remote-emergency: true
 
 # ============================================================================
 #  Appeal codes
@@ -749,6 +772,18 @@ reporting:
   interval-minutes: 10
 
 # ============================================================================
+#  Aegis bot protection (beta)
+#
+#  Join checks, ping and name flood limits and a map captcha during bot attacks.
+#  Needs the PacketEvents plugin. Not available on Sponge. Restart after changes.
+# ============================================================================
+aegis:
+  enabled: false
+  captcha: true
+  # Logs every decision, only for debugging.
+  verbose: false
+
+# ============================================================================
 #  Metrics
 #
 #  Anonymous usage statistics via bStats: server count, platform, Java version
@@ -758,8 +793,8 @@ reporting:
 metrics:
   enabled: true
 
-  # 0 uses the built-in id for this platform. The Bukkit build has one; the
-  # BungeeCord, Velocity and Sponge builds report nothing until an id is set here.
+  # 0 uses the built-in id for this platform. The Bukkit, BungeeCord and
+  # Velocity builds have one; Sponge reports nothing until an id is set here.
   plugin-id: 0
 
 notifications:

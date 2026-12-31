@@ -6,7 +6,7 @@
 
     <groupId>dev.paperstream</groupId>
     <artifactId>proxyshield-parent</artifactId>
-    <version>3.2.0-RELEASE</version>
+    <version>3.3.0-RELEASE</version>
     <packaging>pom</packaging>
 
     <name>ProxyShield</name>
@@ -38,6 +38,10 @@
     </properties>
 
     <repositories>
+        <repository>
+            <id>codemc</id>
+            <url>https://repo.codemc.io/repository/maven-releases/</url>
+        </repository>
         <repository>
             <id>papermc</id>
             <url>https://repo.papermc.io/repository/maven-public/</url>

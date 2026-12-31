@@ -30,6 +30,7 @@ import com.velocitypowered.api.event.connection.LoginEvent;
 import com.velocitypowered.api.event.player.ServerPreConnectEvent;
 import com.velocitypowered.api.event.proxy.ProxyInitializeEvent;
 import com.velocitypowered.api.event.proxy.ProxyShutdownEvent;
+import com.velocitypowered.api.plugin.Dependency;
 import com.velocitypowered.api.plugin.Plugin;
 import com.velocitypowered.api.plugin.annotation.DataDirectory;
 import com.velocitypowered.api.proxy.Player;
@@ -57,11 +58,12 @@ import org.slf4j.Logger;
       // Keep in sync with the version in pom.xml; annotation values must be compile-time constants.
       version = VelocityMain.VERSION,
       description = "Anti-VPN and anti-proxy protection with country filtering and webhook alerts.",
-      authors = {"LucasTHCR"}
+      authors = {"LucasTHCR"},
+      dependencies = {@Dependency(id = "packetevents", optional = true)}
 )
 public final class VelocityMain {
 
-   public static final String VERSION = "3.2.0-RELEASE";
+   public static final String VERSION = "3.3.0-RELEASE";
 
    private final ProxyServer server;
    private final Logger logger;
@@ -103,7 +105,9 @@ public final class VelocityMain {
     * there is nothing to report to.
     */
    private void startMetrics() {
-      int id = core.config().metricsPluginId();
+      int id = core.config().metricsPluginId() > 0
+            ? core.config().metricsPluginId()
+            : MetricsData.VELOCITY_PLUGIN_ID;
       if (!core.config().metricsEnabled() || id <= 0) {
          return;
       }

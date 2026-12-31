@@ -7,7 +7,7 @@
     <parent>
         <groupId>dev.paperstream</groupId>
         <artifactId>proxyshield-parent</artifactId>
-        <version>3.2.0-RELEASE</version>
+        <version>3.3.0-RELEASE</version>
     </parent>
 
     <artifactId>proxyshield-bungee</artifactId>
@@ -56,9 +56,10 @@
                             <createDependencyReducedPom>false</createDependencyReducedPom>
                             <artifactSet>
                                 <includes>
-                                    <include>de.lucasthcr.bridgesave:proxyshield-common</include>
+                                    <include>dev.paperstream:proxyshield-common</include>
                                     <include>dev.paperstream:updater-api</include>
                                     <include>org.bstats:*</include>
+                                    <include>com.github.ben-manes.caffeine:caffeine</include>
                                 </includes>
                             </artifactSet>
                             <relocations>
@@ -69,6 +70,10 @@
                                 <relocation>
                                     <pattern>de.empireblocks.updaterapi</pattern>
                                     <shadedPattern>dev.paperstream.proxyshield.libs.updater</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>com.github.benmanes.caffeine</pattern>
+                                    <shadedPattern>dev.paperstream.proxyshield.libs.caffeine</shadedPattern>
                                 </relocation>
                                 <relocation>
                                     <pattern>org.bstats</pattern>
